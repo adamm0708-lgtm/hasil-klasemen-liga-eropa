@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hasil &amp; Klasemen Liga Eropa</title>
+<meta name="description" content="Hasil, klasemen, dan jadwal liga-liga Eropa — data live, semua jam WIB.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <div class="header-title">
+      <h1>Hasil &amp; Klasemen Liga Eropa</h1>
+      <p class="subtitle">Data live dari ESPN &amp; TheSportsDB &bull; Semua jam WIB</p>
+    </div>
+    <div class="header-meta">
+      <span id="updatedAt" class="updated">Memuat&hellip;</span>
+      <button id="refreshBtn" type="button" title="Muat ulang data">Muat ulang</button>
+    </div>
+  </div>
+  <div class="ticker" id="ticker" aria-label="Berita transfer">
+    <span class="ticker-label">Transfer</span>
+    <div class="ticker-viewport">
+      <div class="ticker-track" id="tickerTrack"><span class="ticker-item">Memuat kabar transfer&hellip;</span></div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <nav class="league-tabs" id="leagueTabs" aria-label="Pilih liga"></nav>
+  <nav class="view-tabs" id="viewTabs" aria-label="Pilih tampilan">
+    <button type="button" data-view="results" class="active">Hasil</button>
+    <button type="button" data-view="table">Klasemen</button>
+    <button type="button" data-view="fixtures">Jadwal</button>
+  </nav>
+  <section id="content" aria-live="polite"></section>
+  <p class="legend" id="legend"></p>
+</main>
+
+<footer>
+  <p>Sumber data: ESPN (hasil, jadwal, klasemen, detail pertandingan, berita) &amp; TheSportsDB (cadangan klasemen). Data diambil langsung dari API publik setiap halaman dibuka &mdash; tanpa data snapshot.</p>
+</footer>
+
+<div class="modal-backdrop" id="modalBackdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <button class="modal-close" id="modalClose" type="button" aria-label="Tutup">&times;</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

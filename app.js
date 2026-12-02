@@ -1,0 +1,694 @@
+'use strict';
+/* Hasil & Klasemen Liga Eropa — data LIVE dari API publik (ESPN + TheSportsDB).
+   Tanpa API key, tanpa proxy CORS, tanpa data snapshot.
+   - Hasil & jadwal: ESPN scoreboard per tanggal (UTC).
+   - Detail laga (gol, kartu, pergantian, statistik): ESPN summary -> keyEvents + boxscore.
+   - Klasemen: ESPN summary -> standings.groups[0].standings.entries (tabel penuh);
+     cadangan: TheSportsDB lookuptable (kunci uji "123", hanya mengembalikan 5 baris).
+   - Ticker transfer: ESPN news, difilter kata kunci transfer. */
+
+var LEAGUES = [
+  { id: 'epl',        name: 'Liga Inggris',      espn: 'eng.1',           tsdb: 4328, size: 20,
+    zones: { ucl: [1, 4], uel: [5, 5], uecl: [6, 6], deg: [18, 20] },
+    zoneLabels: { ucl: 'Zona Liga Champions', uel: 'Zona Liga Europa', uecl: 'Zona Conference League', deg: 'Zona degradasi' } },
+  { id: 'laliga',     name: 'La Liga',           espn: 'esp.1',           tsdb: 4335, size: 20,
+    zones: { ucl: [1, 4], uel: [5, 5], uecl: [6, 6], deg: [18, 20] },
+    zoneLabels: { ucl: 'Zona Liga Champions', uel: 'Zona Liga Europa', uecl: 'Zona Conference League', deg: 'Zona degradasi' } },
+  { id: 'seriea',     name: 'Serie A',           espn: 'ita.1',           tsdb: 4332, size: 20,
+    zones: { ucl: [1, 4], uel: [5, 5], uecl: [6, 6], deg: [18, 20] },
+    zoneLabels: { ucl: 'Zona Liga Champions', uel: 'Zona Liga Europa', uecl: 'Zona Conference League', deg: 'Zona degradasi' } },
+  { id: 'bundesliga', name: 'Bundesliga',        espn: 'ger.1',           tsdb: 4331, size: 18,
+    zones: { ucl: [1, 4], uel: [5, 5], uecl: [6, 6], deg: [17, 18] },
+    zoneLabels: { ucl: 'Zona Liga Champions', uel: 'Zona Liga Europa', uecl: 'Zona Conference League', deg: 'Zona degradasi' } },
+  { id: 'ligue1',     name: 'Ligue 1',           espn: 'fra.1',           tsdb: 4334, size: 18,
+    zones: { ucl: [1, 4], uel: [5, 5], uecl: [6, 6], deg: [17, 18] },
+    zoneLabels: { ucl: 'Zona Liga Champions', uel: 'Zona Liga Europa', uecl: 'Zona Conference League', deg: 'Zona degradasi' } },
+  { id: 'ucl',        name: 'Champions League',  espn: 'uefa.champions',  tsdb: 4480, size: 36,
+    zones: { ucl: [1, 8], uel: [9, 24], deg: [25, 36] },
+    zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } },
+  { id: 'uel',        name: 'Europa League',     espn: 'uefa.europa',     tsdb: 4481, size: 36,
+    zones: { ucl: [1, 8], uel: [9, 24], deg: [25, 36] },
+    zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } },
+  { id: 'uecl',       name: 'Conference League', espn: 'uefa.europa.conf', tsdb: 5071, size: 36,
+    zones: { ucl: [1, 8], uel: [9, 24], deg: [25, 36] },
+    zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } }
+];
+
+var NEWS_SLUGS = ['eng.1', 'esp.1', 'ita.1', 'ger.1', 'fra.1', 'uefa.champions'];
+var TRANSFER_RE = /transfer|rumor|rumour|\bbid\b|sign|deal|target|join|exit/i;
+var CACHE_TTL = 15 * 60 * 1000;      // 15 menit untuk liga+tampilan & ticker
+var SUMMARY_TTL = 60 * 60 * 1000;    // 60 menit untuk detail laga (tidak berubah setelah FT)
+
+var state = { league: LEAGUES[0], view: 'results' };
+var currentEvents = new Map();       // eventId -> event (untuk modal)
+var lastUpdatedTs = null;
+
+/* ---------------- util ---------------- */
+function $(sel) { return document.querySelector(sel); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function normName(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+function num(v) { var n = Number(v); return isFinite(n) ? n : 0; }
+
+var dtfDate = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+var dtfTime = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
+var dtfClock = new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
+
+function fmtDate(iso) { try { return dtfDate.format(new Date(iso)); } catch (e) { return iso; } }
+function fmtTime(iso) { try { return dtfTime.format(new Date(iso)) + ' WIB'; } catch (e) { return ''; } }
+function fmtUpdated(ts) { try { return dtfClock.format(new Date(ts)) + ' WIB'; } catch (e) { return ''; } }
+
+/* tanggal YYYYMMDD (UTC) untuk parameter dates= ESPN */
+function ymdUTC(offsetDays) {
+  var d = new Date(Date.now() + offsetDays * 86400000);
+  var y = d.getUTCFullYear();
+  var m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  var day = String(d.getUTCDate()).padStart(2, '0');
+  return y + m + day;
+}
+
+function ytSearchUrl(home, away) {
+  return 'https://www.youtube.com/results?search_query=' +
+    encodeURIComponent(home + ' vs ' + away + ' highlights');
+}
+
+/* ---------------- cache localStorage ---------------- */
+function getCache(key, ttl) {
+  try {
+    var raw = localStorage.getItem(key);
+    if (!raw) return null;
+    var obj = JSON.parse(raw);
+    if (!obj || !obj.ts || (Date.now() - obj.ts > ttl)) return null;
+    return obj;
+  } catch (e) { return null; }
+}
+function setCache(key, data) {
+  try { localStorage.setItem(key, JSON.stringify({ ts: Date.now(), data: data })); } catch (e) {}
+}
+function clearCache(key) { try { localStorage.removeItem(key); } catch (e) {} }
+
+/* ---------------- API ---------------- */
+function fetchJSON(url, timeoutMs) {
+  var ctrl = new AbortController();
+  var timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 12000);
+  return fetch(url, { signal: ctrl.signal }).then(function (res) {
+    clearTimeout(timer);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }).catch(function (err) {
+    clearTimeout(timer);
+    throw err;
+  });
+}
+function espnScoreboard(slug, ymd) {
+  return fetchJSON('https://site.api.espn.com/apis/site/v2/sports/soccer/' + slug + '/scoreboard?dates=' + ymd);
+}
+function espnSummary(slug, eventId) {
+  return fetchJSON('https://site.api.espn.com/apis/site/v2/sports/soccer/' + slug + '/summary?event=' + eventId);
+}
+function espnNews(slug, limit) {
+  return fetchJSON('https://site.api.espn.com/apis/site/v2/sports/soccer/' + slug + '/news?limit=' + (limit || 10));
+}
+function tsdbTable(id) {
+  return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/lookuptable.php?l=' + id + '&s=2026-2027');
+}
+
+/* ---------------- pemuat data ---------------- */
+function loadResults(league) {
+  var key = 'ler_' + league.id + '_results';
+  var cached = getCache(key, CACHE_TTL);
+  if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
+  var days = [0, -1, -2, -3, -4, -5, -6];
+  return Promise.allSettled(days.map(function (o) { return espnScoreboard(league.espn, ymdUTC(o)); }))
+    .then(function (settled) {
+      var map = new Map();
+      var anyOk = false;
+      settled.forEach(function (s) {
+        if (s.status !== 'fulfilled') return;
+        anyOk = true;
+        (s.value.events || []).forEach(function (ev) {
+          var st = ev.status && ev.status.type && ev.status.type.state;
+          if (st === 'post') map.set(ev.id, ev);
+        });
+      });
+      if (!anyOk) throw new Error('Gagal memuat hasil — periksa koneksi internet, lalu coba lagi.');
+      var events = Array.from(map.values()).sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+      setCache(key, events);
+      return { data: events, ts: Date.now(), cached: false };
+    });
+}
+
+function loadFixtures(league) {
+  var key = 'ler_' + league.id + '_fixtures';
+  var cached = getCache(key, CACHE_TTL);
+  if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
+  var days = [0, 1, 2, 3, 4, 5, 6, 7];
+  return Promise.allSettled(days.map(function (o) { return espnScoreboard(league.espn, ymdUTC(o)); }))
+    .then(function (settled) {
+      var map = new Map();
+      var anyOk = false;
+      settled.forEach(function (s) {
+        if (s.status !== 'fulfilled') return;
+        anyOk = true;
+        (s.value.events || []).forEach(function (ev) {
+          var st = ev.status && ev.status.type && ev.status.type.state;
+          if (st === 'pre') map.set(ev.id, ev);
+        });
+      });
+      if (!anyOk) throw new Error('Gagal memuat jadwal — periksa koneksi internet, lalu coba lagi.');
+      var events = Array.from(map.values()).sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
+      setCache(key, events);
+      return { data: events, ts: Date.now(), cached: false };
+    });
+}
+
+/* cari satu event terbaru untuk mengambil klasemen dari summary-nya */
+function findAnchorEvent(league) {
+  var cachedRes = getCache('ler_' + league.id + '_results', CACHE_TTL);
+  if (cachedRes && cachedRes.data && cachedRes.data.length) return Promise.resolve(cachedRes.data[0].id);
+  var batches = [[0, -1, -2, -3, -4, -5, -6], [-7, -8, -9, -10, -11, -12, -13]];
+  var chain = Promise.resolve(null);
+  batches.forEach(function (batch) {
+    chain = chain.then(function (found) {
+      if (found) return found;
+      return Promise.allSettled(batch.map(function (o) { return espnScoreboard(league.espn, ymdUTC(o)); }))
+        .then(function (settled) {
+          var evs = [];
+          settled.forEach(function (s) {
+            if (s.status === 'fulfilled') evs.push.apply(evs, (s.value.events || []));
+          });
+          evs.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+          return evs.length ? evs[0].id : null;
+        });
+    });
+  });
+  return chain;
+}
+
+function logoOf(entry) {
+  var l = entry && entry.logo;
+  if (Array.isArray(l)) return (l[0] && (l[0].href || l[0])) || '';
+  if (l && typeof l === 'object') return l.href || '';
+  return l || '';
+}
+
+function loadTable(league) {
+  var key = 'ler_' + league.id + '_table';
+  var cached = getCache(key, CACHE_TTL);
+  if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
+
+  /* 1) Utama: klasemen penuh dari ESPN summary */
+  return findAnchorEvent(league).then(function (anchorId) {
+    if (!anchorId) throw new Error('no-anchor');
+    return espnSummary(league.espn, anchorId);
+  }).then(function (sum) {
+    var entries = (((sum || {}).standings || {}).groups || [])[0];
+    entries = (entries && entries.standings && entries.standings.entries) || [];
+    if (!entries.length) throw new Error('no-entries');
+    var rows = entries.map(function (e) {
+      var stat = {};
+      (e.stats || []).forEach(function (s) { stat[s.name] = s; });
+      return {
+        rank: num(stat.rank && stat.rank.value),
+        team: e.team || '',
+        logo: logoOf(e),
+        played: num(stat.gamesPlayed && stat.gamesPlayed.value),
+        won: num(stat.wins && stat.wins.value),
+        drawn: num(stat.ties && stat.ties.value),
+        lost: num(stat.losses && stat.losses.value),
+        gd: num(stat.pointDifferential && stat.pointDifferential.value),
+        points: num(stat.points && stat.points.value)
+      };
+    });
+    var data = { rows: rows, source: 'ESPN', partial: false };
+    setCache(key, data);
+    return { data: data, ts: Date.now(), cached: false };
+  }).catch(function () {
+    /* 2) Cadangan: TheSportsDB (kunci uji hanya mengembalikan 5 baris — jujur dilabeli) */
+    return tsdbTable(league.tsdb).then(function (d) {
+      var rows = (d.table || []).map(function (r) {
+        return {
+          rank: num(r.intRank), team: r.strTeam || '', logo: r.strBadge || '',
+          played: num(r.intPlayed), won: num(r.intWin), drawn: num(r.intDraw),
+          lost: num(r.intLoss), gd: num(r.intGoalDifference), points: num(r.intPoints),
+          gf: num(r.intGoalsFor), ga: num(r.intGoalsAgainst)
+        };
+      });
+      if (!rows.length) throw new Error('Klasemen gagal dimuat dari semua sumber.');
+      var data = { rows: rows, source: 'TheSportsDB', partial: rows.length < league.size };
+      setCache(key, data);
+      return { data: data, ts: Date.now(), cached: false };
+    });
+  });
+}
+
+/* ---------------- ticker transfer ---------------- */
+function loadTicker() {
+  var cached = getCache('ler_ticker', CACHE_TTL);
+  if (cached) { renderTicker(cached.data); return; }
+  Promise.allSettled(NEWS_SLUGS.map(function (s) { return espnNews(s, 10); }))
+    .then(function (settled) {
+      var seen = {};
+      var items = [];
+      settled.forEach(function (st) {
+        if (st.status !== 'fulfilled') return;
+        (st.value.articles || []).forEach(function (a) {
+          var h = a.headline || '';
+          if (!TRANSFER_RE.test(h)) return;
+          var k = h.toLowerCase();
+          if (seen[k]) return;
+          seen[k] = true;
+          var url = (a.links && a.links.web && a.links.web.href) || '';
+          items.push({ headline: h, url: url });
+        });
+      });
+      if (items.length) setCache('ler_ticker', items);
+      renderTicker(items);
+    })
+    .catch(function () { renderTicker([]); });
+}
+
+function renderTicker(items) {
+  var track = $('#tickerTrack');
+  if (!items || !items.length) {
+    track.innerHTML = '<span class="ticker-item">Belum ada kabar transfer terbaru hari ini.</span>';
+    return;
+  }
+  var html = items.map(function (it) {
+    var inner = esc(it.headline);
+    if (it.url) return '<a class="ticker-item" href="' + esc(it.url) + '" target="_blank" rel="noopener">' + inner + '</a><span class="ticker-sep">&#9679;</span>';
+    return '<span class="ticker-item">' + inner + '</span><span class="ticker-sep">&#9679;</span>';
+  }).join('');
+  track.innerHTML = html + html; /* ganda untuk loop mulus */
+}
+
+/* ---------------- render ---------------- */
+function compOf(ev, side) {
+  var comps = ((ev.competitions || [])[0] || {}).competitors || [];
+  for (var i = 0; i < comps.length; i++) {
+    if (comps[i].homeAway === side) return comps[i];
+  }
+  return comps[side === 'home' ? 0 : 1] || {};
+}
+function teamName(c) {
+  var t = c.team || {};
+  return t.shortDisplayName || t.displayName || t.name || '';
+}
+function teamLogo(c) { return (c.team && c.team.logo) || ''; }
+function teamScore(c) { return (c.score == null ? '' : String(c.score)); }
+
+function showLoading(msg) {
+  $('#content').innerHTML = '<div class="loading"><div class="spinner"></div>' + esc(msg || 'Memuat data live…') + '</div>';
+  $('#legend').textContent = '';
+}
+function showError(msg) {
+  $('#content').innerHTML = '<div class="error-box"><p>' + esc(msg) + '</p>' +
+    '<button type="button" data-action="retry">Coba lagi</button></div>';
+  $('#legend').textContent = '';
+}
+function setUpdated(ts) {
+  lastUpdatedTs = ts;
+  $('#updatedAt').textContent = ts ? ('Terakhir diperbarui ' + fmtUpdated(ts)) : 'Belum diperbarui';
+}
+
+function groupByWibDate(events) {
+  var groups = {};
+  var order = [];
+  events.forEach(function (ev) {
+    var key = fmtDate(ev.date);
+    if (!groups[key]) { groups[key] = []; order.push(key); }
+    groups[key].push(ev);
+  });
+  return order.map(function (k) { return { date: k, events: groups[k] }; });
+}
+
+function matchRowHtml(ev, opts) {
+  var home = compOf(ev, 'home');
+  var away = compOf(ev, 'away');
+  var hn = teamName(home), an = teamName(away);
+  var clickable = opts && opts.clickable;
+  var timeHtml;
+  if (opts && opts.mode === 'fixtures') {
+    timeHtml = '<span>' + esc(fmtTime(ev.date)) + '</span>';
+  } else {
+    var detail = (ev.status && ev.status.type && ev.status.type.detail) || 'FT';
+    timeHtml = '<span class="ft">' + esc(detail) + '</span><br><span>' + esc(fmtTime(ev.date)) + '</span>';
+  }
+  var scoreHtml = (opts && opts.mode === 'fixtures')
+    ? '<span class="dash">vs</span>'
+    : '<span>' + esc(teamScore(home)) + '</span> - <span>' + esc(teamScore(away)) + '</span>';
+  var cls = 'match' + (clickable ? ' clickable' : '');
+  return '<article class="' + cls + '" ' + (clickable ? 'data-event-id="' + esc(ev.id) + '" tabindex="0" role="button" aria-label="Lihat detail ' + esc(hn + ' vs ' + an) + '"' : '') + '>' +
+    '<div class="match-time">' + timeHtml + '</div>' +
+    '<div class="team home"><span>' + esc(hn) + '</span>' + (teamLogo(home) ? '<img src="' + esc(teamLogo(home)) + '" alt="" loading="lazy">' : '') + '</div>' +
+    '<div class="score">' + scoreHtml + '</div>' +
+    '<div class="team away">' + (teamLogo(away) ? '<img src="' + esc(teamLogo(away)) + '" alt="" loading="lazy">' : '') + '<span>' + esc(an) + '</span></div>' +
+    '<div class="chev">' + (clickable ? '&#8250;' : '') + '</div>' +
+    (clickable
+      ? '<a class="yt-link" href="' + esc(ytSearchUrl(hn, an)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">&#9654; Tonton cuplikan di YouTube</a>'
+      : '') +
+    '</article>';
+}
+
+function renderResults(events) {
+  currentEvents = new Map();
+  events.forEach(function (ev) { currentEvents.set(String(ev.id), ev); });
+  if (!events.length) {
+    $('#content').innerHTML = '<div class="empty-box">Belum ada hasil dalam 7 hari terakhir untuk liga ini.</div>';
+    $('#legend').textContent = '';
+    return;
+  }
+  var html = groupByWibDate(events).map(function (g) {
+    return '<div class="date-group"><h2>' + esc(g.date) + '</h2>' +
+      g.events.map(function (ev) { return matchRowHtml(ev, { mode: 'results', clickable: true }); }).join('') + '</div>';
+  }).join('');
+  $('#content').innerHTML = html;
+  $('#legend').textContent = 'Ketuk satu hasil untuk melihat pencetak gol, kartu, dan statistik. Tautan YouTube membuka pencarian cuplikan laga tersebut.';
+}
+
+function renderFixtures(events) {
+  if (!events.length) {
+    $('#content').innerHTML = '<div class="empty-box">Belum ada jadwal dalam 7 hari ke depan untuk liga ini.</div>';
+    $('#legend').textContent = '';
+    return;
+  }
+  var html = groupByWibDate(events).map(function (g) {
+    return '<div class="date-group"><h2>' + esc(g.date) + '</h2>' +
+      g.events.map(function (ev) { return matchRowHtml(ev, { mode: 'fixtures', clickable: false }); }).join('') + '</div>';
+  }).join('');
+  $('#content').innerHTML = html;
+  $('#legend').textContent = 'Semua jam sudah dalam WIB.';
+}
+
+function zoneOf(league, rank) {
+  var z = league.zones;
+  if (z.ucl && rank >= z.ucl[0] && rank <= z.ucl[1]) return 'ucl';
+  if (z.uel && rank >= z.uel[0] && rank <= z.uel[1]) return 'uel';
+  if (z.uecl && rank >= z.uecl[0] && rank <= z.uecl[1]) return 'uecl';
+  if (z.deg && rank >= z.deg[0] && rank <= z.deg[1]) return 'deg';
+  return '';
+}
+function zoneColor(cls) {
+  return { ucl: '#1f9d55', uel: '#e07b00', uecl: '#2563eb', deg: '#c0392b' }[cls] || '#999';
+}
+
+function renderTable(league, data) {
+  var rows = data.rows || [];
+  if (!rows.length) {
+    $('#content').innerHTML = '<div class="empty-box">Klasemen belum tersedia untuk liga ini.</div>';
+    $('#legend').textContent = '';
+    return;
+  }
+  var hasGF = rows.some(function (r) { return r.gf != null; });
+  var html = '<div class="table-wrap"><table class="standings"><thead><tr>' +
+    '<th>#</th><th style="text-align:left">Tim</th><th>M</th><th>Mng</th><th>S</th><th>K</th>' +
+    (hasGF ? '<th>GM</th><th>GA</th>' : '') +
+    '<th>SG</th><th>Poin</th></tr></thead><tbody>';
+  rows.forEach(function (r) {
+    var z = zoneOf(league, r.rank);
+    html += '<tr' + (z ? ' class="z-' + z + '"' : '') + '>' +
+      '<td>' + r.rank + '</td>' +
+      '<td class="team-cell">' + (r.logo ? '<img src="' + esc(r.logo) + '" alt="" loading="lazy">' : '') + esc(r.team) + '</td>' +
+      '<td>' + r.played + '</td><td>' + r.won + '</td><td>' + r.drawn + '</td><td>' + r.lost + '</td>' +
+      (hasGF ? '<td>' + r.gf + '</td><td>' + r.ga + '</td>' : '') +
+      '<td>' + (r.gd > 0 ? '+' + r.gd : r.gd) + '</td>' +
+      '<td class="pts">' + r.points + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  if (data.partial) {
+    html += '<p class="note">Menampilkan ' + rows.length + ' dari ' + league.size + ' tim — sumber cadangan (TheSportsDB) hanya menyediakan 5 baris teratas. Muat ulang untuk mencoba sumber utama (ESPN).</p>';
+  }
+  $('#content').innerHTML = html;
+  var legendParts = [];
+  Object.keys(league.zoneLabels).forEach(function (k) {
+    legendParts.push('<span class="sw" style="background:' + zoneColor(k) + '"></span>' + esc(league.zoneLabels[k]));
+  });
+  $('#legend').innerHTML = legendParts.join('') + ' &nbsp;•&nbsp; Sumber: ' + esc(data.source || 'ESPN');
+}
+
+/* ---------------- detail laga (modal) ---------------- */
+function normTeam(s) { return normName(s); }
+
+function parseKeyEvents(keyEvents, homeName, awayName) {
+  var goals = [], cards = [], subs = [];
+  (keyEvents || []).forEach(function (ev) {
+    var type = (ev.type && ev.type.text) || '';
+    var clock = (ev.clock && ev.clock.displayValue) || '';
+    var text = ev.text || '';
+    if (type === 'Goal' || type === 'Penalty - Scored') {
+      var m = text.match(/\. ([^(]+) \(([^)]+)\)/);
+      var scorer = m ? m[1].trim() : '';
+      var team = m ? m[2].trim() : '';
+      var assistM = text.match(/Assisted by ([^.]+)\./);
+      var isPen = /penalt/i.test(text) || type.indexOf('Penalty') !== -1;
+      goals.push({ clock: clock, scorer: scorer, team: team, assist: assistM ? assistM[1].trim() : '', pen: isPen, og: false, text: text });
+    } else if (type === 'Own Goal') {
+      var om = text.match(/Own Goal by ([^,]+),\s*([^.]+)\./);
+      var player = om ? om[1].trim() : '';
+      var ownTeam = om ? om[2].trim() : '';
+      /* gol bunuh diri dihitung untuk tim lawan */
+      var credited = '';
+      if (ownTeam && normTeam(ownTeam) === normTeam(homeName)) credited = awayName;
+      else if (ownTeam && normTeam(ownTeam) === normTeam(awayName)) credited = homeName;
+      goals.push({ clock: clock, scorer: player, team: credited, assist: '', pen: false, og: true, text: text });
+    } else if (type === 'Yellow Card' || type === 'Red Card' || type === 'Second Yellow Card') {
+      var cm = text.match(/^(.+?) \((.+?)\) is shown the (.+?) card/);
+      cards.push({
+        clock: clock,
+        player: cm ? cm[1].trim() : text,
+        team: cm ? cm[2].trim() : '',
+        kind: (/red/i.test(type) || /second yellow/i.test(type)) ? 'Kartu merah' : 'Kartu kuning'
+      });
+    } else if (type === 'Substitution') {
+      var sm = text.match(/Substitution, ([^.]+)\. (.+) replaces (.+)\./);
+      if (sm) subs.push({ clock: clock, team: sm[1].trim(), masuk: sm[2].trim(), keluar: sm[3].trim() });
+    }
+  });
+  return { goals: goals, cards: cards, subs: subs };
+}
+
+function statRows(boxscore) {
+  var teams = ((boxscore || {}).teams || []);
+  if (teams.length < 2) return null;
+  function bySide(side) {
+    for (var i = 0; i < teams.length; i++) {
+      if (teams[i].homeAway === side) return teams[i];
+    }
+    return teams[side === 'home' ? 0 : 1] || { statistics: [] };
+  }
+  function statMap(t) {
+    var m = {};
+    (t.statistics || []).forEach(function (s) { m[s.name] = s.displayValue; });
+    return m;
+  }
+  var h = statMap(bySide('home'));
+  var a = statMap(bySide('away'));
+  var defs = [
+    { name: 'possessionPct', label: 'Penguasaan bola' },
+    { name: 'totalShots', label: 'Tembakan' },
+    { name: 'shotsOnTarget', label: 'Tembakan tepat sasaran' },
+    { name: 'wonCorners', label: 'Tendangan sudut' },
+    { name: 'foulsCommitted', label: 'Pelanggaran' },
+    { name: 'yellowCards', label: 'Kartu kuning' },
+    { name: 'redCards', label: 'Kartu merah' },
+    { name: 'accuratePasses', label: 'Umpan akurat' }
+  ];
+  return defs.filter(function (d) { return h[d.name] != null && a[d.name] != null; })
+    .map(function (d) { return { label: d.label, home: h[d.name], away: a[d.name] }; });
+}
+
+function openMatch(eventId) {
+  var ev = currentEvents.get(String(eventId));
+  if (!ev) return;
+  var league = state.league; /* bekukan liga saat modal dibuka */
+  var backdrop = $('#modalBackdrop');
+  var body = $('#modalBody');
+  var home = compOf(ev, 'home');
+  var away = compOf(ev, 'away');
+  var hn = teamName(home), an = teamName(away);
+  backdrop.hidden = false;
+  document.body.style.overflow = 'hidden';
+  body.innerHTML = '<div class="loading"><div class="spinner"></div>Memuat detail laga…</div>';
+
+  function renderDetail(sum) {
+    var venue = sum && sum.gameInfo && sum.gameInfo.venue;
+    var venueTxt = venue ? (venue.fullName || venue.shortName || '') : '';
+    if (venue && venue.address && venue.address.city) venueTxt += ' — ' + venue.address.city;
+    if (sum && sum.gameInfo && sum.gameInfo.attendance) venueTxt += ' • Penonton: ' + Number(sum.gameInfo.attendance).toLocaleString('id-ID');
+    var statusTxt = (ev.status && ev.status.type && ev.status.type.detail) || 'FT';
+
+    var html = '<h2 id="modalTitle">' + esc(hn) + ' vs ' + esc(an) + '</h2>' +
+      '<p class="modal-sub">' + esc(league.name) + ' • ' + esc(fmtDate(ev.date)) + ' • ' + esc(fmtTime(ev.date)) + (venueTxt ? ' • ' + esc(venueTxt) : '') + '</p>' +
+      '<div class="modal-score">' +
+        '<div class="team">' + (teamLogo(home) ? '<img src="' + esc(teamLogo(home)) + '" alt="">' : '') + '<span>' + esc(hn) + '</span></div>' +
+        '<div class="big-score">' + esc(teamScore(home)) + ' - ' + esc(teamScore(away)) + '<small>' + esc(statusTxt) + '</small></div>' +
+        '<div class="team">' + (teamLogo(away) ? '<img src="' + esc(teamLogo(away)) + '" alt="">' : '') + '<span>' + esc(an) + '</span></div>' +
+      '</div>';
+
+    if (!sum) {
+      html += '<p class="note">Detail tidak tersedia saat ini — skor di atas tetap dari data live ESPN.</p>';
+    } else {
+      var parsed = parseKeyEvents(sum.keyEvents, hn, an);
+      if (parsed.goals.length) {
+        html += '<h3>Pencetak gol</h3><ul class="goal-list">' + parsed.goals.map(function (g) {
+          var badge = g.pen ? '<span class="badge pen">Penalti</span>' : (g.og ? '<span class="badge og">Gol bunuh diri</span>' : '');
+          var assist = g.assist ? ' <span style="color:var(--muted)">(assist: ' + esc(g.assist) + ')</span>' : '';
+          return '<li><span class="min">' + esc(g.clock) + '</span>' + esc(g.scorer || 'Gol') +
+            (g.team ? ' <span style="color:var(--muted)">(' + esc(g.team) + ')</span>' : '') + badge + assist + '</li>';
+        }).join('') + '</ul>';
+      } else {
+        html += '<h3>Pencetak gol</h3><p class="note">Tidak ada gol tercatat untuk laga ini.</p>';
+      }
+      if (parsed.cards.length) {
+        html += '<h3>Kartu</h3><ul class="event-list">' + parsed.cards.map(function (c) {
+          return '<li><span class="min">' + esc(c.clock) + '</span>' + esc(c.player) +
+            (c.team ? ' <span style="color:var(--muted)">(' + esc(c.team) + ')</span>' : '') + ' — ' + esc(c.kind) + '</li>';
+        }).join('') + '</ul>';
+      }
+      if (parsed.subs.length) {
+        html += '<h3>Pergantian pemain</h3><ul class="event-list">' + parsed.subs.map(function (s) {
+          return '<li><span class="min">' + esc(s.clock) + '</span>' + esc(s.masuk) + ' masuk, ' + esc(s.keluar) + ' keluar' +
+            ' <span style="color:var(--muted)">(' + esc(s.team) + ')</span></li>';
+        }).join('') + '</ul>';
+      }
+      var stats = statRows(sum.boxscore);
+      if (stats && stats.length) {
+        html += '<h3>Statistik</h3>' + stats.map(function (st) {
+          var hv = parseFloat(String(st.home).replace('%', '')) || 0;
+          var av = parseFloat(String(st.away).replace('%', '')) || 0;
+          var tot = hv + av;
+          var hp = tot > 0 ? (hv / tot * 100) : 50;
+          return '<div class="stat-row"><span class="val">' + esc(st.home) + '</span>' +
+            '<span class="bar"><i class="home" style="width:' + hp.toFixed(1) + '%"></i><i class="away" style="width:' + (100 - hp).toFixed(1) + '%"></i></span>' +
+            '<span class="val">' + esc(st.away) + '</span>' +
+            '<span class="lbl">' + esc(st.label) + '</span></div>';
+        }).join('');
+      }
+    }
+
+    html += '<div class="modal-actions"><a href="' + esc(ytSearchUrl(hn, an)) + '" target="_blank" rel="noopener">&#9654; Tonton cuplikan di YouTube</a></div>';
+    body.innerHTML = html;
+  }
+
+  var cacheKey = 'ler_sum_' + ev.id;
+  var cached = getCache(cacheKey, SUMMARY_TTL);
+  if (cached) { renderDetail(cached.data); return; }
+  espnSummary(league.espn, ev.id)
+    .then(function (sum) { setCache(cacheKey, sum); renderDetail(sum); })
+    .catch(function () { renderDetail(null); });
+}
+
+function closeModal() {
+  $('#modalBackdrop').hidden = true;
+  document.body.style.overflow = '';
+}
+
+/* ---------------- orkestrasi tampilan ---------------- */
+function loadCurrentView() {
+  var league = state.league;
+  var view = state.view;
+  if (view === 'results') {
+    showLoading('Memuat hasil ' + league.name + '…');
+    loadResults(league).then(function (r) {
+      if (state.league !== league || state.view !== view) return;
+      setUpdated(r.ts);
+      renderResults(r.data);
+    }).catch(function (err) {
+      if (state.league !== league || state.view !== view) return;
+      showError(err.message || 'Gagal memuat hasil.');
+    });
+  } else if (view === 'fixtures') {
+    showLoading('Memuat jadwal ' + league.name + '…');
+    loadFixtures(league).then(function (r) {
+      if (state.league !== league || state.view !== view) return;
+      setUpdated(r.ts);
+      renderFixtures(r.data);
+    }).catch(function (err) {
+      if (state.league !== league || state.view !== view) return;
+      showError(err.message || 'Gagal memuat jadwal.');
+    });
+  } else {
+    showLoading('Memuat klasemen ' + league.name + '…');
+    loadTable(league).then(function (r) {
+      if (state.league !== league || state.view !== view) return;
+      setUpdated(r.ts);
+      renderTable(league, r.data);
+    }).catch(function (err) {
+      if (state.league !== league || state.view !== view) return;
+      showError(err.message || 'Gagal memuat klasemen.');
+    });
+  }
+}
+
+function buildLeagueTabs() {
+  var nav = $('#leagueTabs');
+  nav.innerHTML = LEAGUES.map(function (l) {
+    return '<button type="button" data-league="' + l.id + '"' + (l.id === state.league.id ? ' class="active"' : '') + '>' + esc(l.name) + '</button>';
+  }).join('');
+}
+
+function setView(view) {
+  state.view = view;
+  var btns = document.querySelectorAll('#viewTabs button');
+  btns.forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-view') === view); });
+  loadCurrentView();
+}
+
+function setLeague(id) {
+  var found = null;
+  LEAGUES.forEach(function (l) { if (l.id === id) found = l; });
+  if (!found) return;
+  state.league = found;
+  buildLeagueTabs();
+  loadCurrentView();
+}
+
+function init() {
+  buildLeagueTabs();
+  document.querySelectorAll('#viewTabs button').forEach(function (b) {
+    b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
+  });
+  $('#leagueTabs').addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-league]');
+    if (btn) setLeague(btn.getAttribute('data-league'));
+  });
+  $('#content').addEventListener('click', function (e) {
+    var retry = e.target.closest('[data-action="retry"]');
+    if (retry) { loadCurrentView(); return; }
+    var row = e.target.closest('[data-event-id]');
+    if (row) openMatch(row.getAttribute('data-event-id'));
+  });
+  $('#content').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      var row = e.target.closest('[data-event-id]');
+      if (row) openMatch(row.getAttribute('data-event-id'));
+    }
+  });
+  $('#refreshBtn').addEventListener('click', function () {
+    var l = state.league;
+    clearCache('ler_' + l.id + '_results');
+    clearCache('ler_' + l.id + '_fixtures');
+    clearCache('ler_' + l.id + '_table');
+    clearCache('ler_ticker');
+    setUpdated(null);
+    $('#updatedAt').textContent = 'Memuat ulang…';
+    loadTicker();
+    loadCurrentView();
+  });
+  $('#modalClose').addEventListener('click', closeModal);
+  $('#modalBackdrop').addEventListener('click', function (e) {
+    if (e.target === e.currentTarget) closeModal();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') closeModal();
+  });
+  loadTicker();
+  loadCurrentView();
+}
+
+document.addEventListener('DOMContentLoaded', init);
