@@ -452,3 +452,71 @@ footer { max-width: 960px; margin: 0 auto; padding: 8px 16px 28px; color: var(--
 .watch-link { display: block; font-size: 0.88rem; font-weight: 700; color: var(--text); text-decoration: none; padding: 6px 0; border-top: 1px solid var(--border); }
 .watch-link:first-of-type { border-top: 0; }
 .watch-link:hover { color: var(--accent); text-decoration: underline; }
+
+/* ---------- Live ---------- */
+.live-count {
+  display: inline-block;
+  min-width: 20px;
+  padding: 1px 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 900;
+  text-align: center;
+  vertical-align: 1px;
+}
+.live-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--red);
+  margin-right: 5px;
+  vertical-align: 1px;
+  animation: live-pulse 1.4s ease-in-out infinite;
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(217, 43, 31, 0.55); }
+  50% { opacity: 0.65; box-shadow: 0 0 0 5px rgba(217, 43, 31, 0); }
+}
+.live-pill {
+  display: inline-block;
+  background: var(--red);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  border-radius: 4px;
+  padding: 2px 7px;
+  vertical-align: 2px;
+}
+.live-pill.sm { font-size: 0.62rem; padding: 1px 5px; margin-left: 5px; }
+.match.live { border-left-color: var(--red); }
+.match.live .live-clock { font-weight: 900; color: var(--red); font-size: 0.95rem; white-space: nowrap; }
+.match.live .live-clock .live-dot { margin-right: 4px; }
+.score.live-score { color: var(--red); }
+.live-banner {
+  background: var(--ink);
+  color: #fff;
+  border-radius: 12px;
+  padding: 11px 14px;
+  margin-bottom: 10px;
+  font-size: 0.88rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  box-shadow: var(--shadow);
+}
+.live-banner strong { letter-spacing: 0.06em; }
+.live-banner span:last-child { color: rgba(255, 255, 255, 0.7); font-weight: 600; }
+.standings td.mv-cell { padding: 9px 2px; width: 34px; }
+.mv { display: inline-block; font-size: 0.72rem; font-weight: 900; white-space: nowrap; }
+.mv.up { color: #1f9d55; }
+.mv.down { color: var(--red); }
+.mv.same { color: var(--muted); }
+@media (prefers-color-scheme: dark) {
+  .mv.up { color: #2ee06f; }
+}

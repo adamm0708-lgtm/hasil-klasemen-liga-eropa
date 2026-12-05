@@ -38,8 +38,10 @@ var NEWS_SLUGS = ['eng.1', 'esp.1', 'ita.1', 'ger.1', 'fra.1', 'uefa.champions']
 var TRANSFER_RE = /transfer|rumor|rumour|\bbid\b|sign|deal|target|join|exit/i;
 var CACHE_TTL = 15 * 60 * 1000;      // 15 menit untuk liga+tampilan & ticker
 var SUMMARY_TTL = 60 * 60 * 1000;    // 60 menit untuk detail laga (tidak berubah setelah FT)
+var LIVE_TTL = 30 * 1000;            // 30 detik untuk data live (skor + menit berjalan)
+var LIVE_POLL_MS = 30 * 1000;        // refresh otomatis tiap 30 detik saat tab Live / Klasemen dibuka
 
-var state = { league: LEAGUES[0], view: 'results' };
+var state = { league: LEAGUES[0], view: 'results', liveTimer: null, lastTable: null, lastTableLeague: null };
 var currentEvents = new Map();       // eventId -> event (untuk modal)
 var lastUpdatedTs = null;
 
@@ -165,6 +167,86 @@ function loadFixtures(league) {
       setCache(key, events);
       return { data: events, ts: Date.now(), cached: false };
     });
+}
+
+/* ---------------- data LIVE ----------------
+   Skor + menit berjalan dari ESPN scoreboard. Satu laga bisa menyeberang
+   tanggal UTC (mis. kick-off 00:30 WIB = 17:30 UTC sehari sebelumnya),
+   jadi selalu ambil hari ini + kemarin (UTC). State 'in' = sedang jalan. */
+function isLiveEvent(ev) {
+  var st = ev.status && ev.status.type && ev.status.type.state;
+  return st === 'in';
+}
+
+function liveEventsFromSettled(settled) {
+  var map = new Map();
+  settled.forEach(function (s) {
+    if (s.status !== 'fulfilled') return;
+    (s.value.events || []).forEach(function (ev) {
+      if (isLiveEvent(ev)) map.set(ev.id, ev);
+    });
+  });
+  return Array.from(map.values());
+}
+
+/* semua laga live dari 8 liga (untuk tab Live + badge jumlah) */
+function loadLiveAll(force) {
+  var key = 'ler_live_all';
+  if (!force) {
+    var cached = getCache(key, LIVE_TTL);
+    if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
+  }
+  var jobs = [];
+  LEAGUES.forEach(function (l) {
+    jobs.push(espnScoreboard(l.espn, ymdUTC(0)).then(function (d) { return { league: l, data: d }; }));
+    jobs.push(espnScoreboard(l.espn, ymdUTC(-1)).then(function (d) { return { league: l, data: d }; }));
+  });
+  return Promise.allSettled(jobs).then(function (settled) {
+    var matches = [];
+    var anyOk = false;
+    settled.forEach(function (s) {
+      if (s.status !== 'fulfilled') return;
+      anyOk = true;
+      liveEventsFromSettled([{ status: 'fulfilled', value: s.value.data }]).forEach(function (ev) {
+        matches.push({ league: s.value.league, event: ev });
+      });
+    });
+    if (!anyOk) throw new Error('Gagal memuat laga live — periksa koneksi internet, lalu coba lagi.');
+    matches.sort(function (a, b) { return new Date(a.event.date) - new Date(b.event.date); });
+    setCache(key, matches);
+    return { data: matches, ts: Date.now(), cached: false };
+  });
+}
+
+/* laga live satu liga (untuk overlay klasemen live) */
+function loadLiveLeague(league, force) {
+  var key = 'ler_' + league.id + '_live';
+  if (!force) {
+    var cached = getCache(key, LIVE_TTL);
+    if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
+  }
+  return Promise.allSettled([espnScoreboard(league.espn, ymdUTC(0)), espnScoreboard(league.espn, ymdUTC(-1))])
+    .then(function (settled) {
+      var anyOk = false;
+      settled.forEach(function (s) { if (s.status === 'fulfilled') anyOk = true; });
+      if (!anyOk) throw new Error('live-unavailable');
+      var events = liveEventsFromSettled(settled);
+      events.sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
+      setCache(key, events);
+      return { data: events, ts: Date.now(), cached: false };
+    });
+}
+
+function updateLiveBadge(count) {
+  var el = $('#liveCount');
+  if (!el) return;
+  if (count > 0) {
+    el.hidden = false;
+    el.textContent = count;
+  } else {
+    el.hidden = true;
+    el.textContent = '';
+  }
 }
 
 /* cari satu event terbaru untuk mengambil klasemen dari summary-nya */
@@ -385,6 +467,170 @@ function renderFixtures(events) {
   $('#legend').textContent = 'Semua jam sudah dalam WIB.';
 }
 
+/* ---------------- tab Live ---------------- */
+var HALF_ID = {
+  'Halftime': 'Jeda', 'End of 1st Half': 'Jeda',
+  '1st Half': 'Babak 1', '2nd Half': 'Babak 2',
+  '1st Extra Time': 'ET Babak 1', '2nd Extra Time': 'ET Babak 2',
+  'Penalties': 'Adu Penalti', 'Full Time': 'FT'
+};
+
+function liveMatchRowHtml(ev) {
+  var home = compOf(ev, 'home');
+  var away = compOf(ev, 'away');
+  var hn = teamName(home), an = teamName(away);
+  var clock = (ev.status && ev.status.displayClock) || '';
+  var detail = (ev.status && ev.status.type && ev.status.type.detail) || '';
+  var detailId = HALF_ID[detail] || detail;
+  var timeHtml = '<span class="live-clock"><span class="live-dot"></span>' + esc(clock) + '</span><br><span>' + esc(detailId) + '</span>';
+  return '<article class="match live clickable" data-event-id="' + esc(ev.id) + '" tabindex="0" role="button" aria-label="Lihat detail ' + esc(hn + ' vs ' + an) + '">' +
+    '<div class="match-time">' + timeHtml + '</div>' +
+    '<div class="team home"><span>' + esc(hn) + '</span>' + (teamLogo(home) ? '<img src="' + esc(teamLogo(home)) + '" alt="" loading="lazy">' : '') + '</div>' +
+    '<div class="score live-score"><span>' + esc(teamScore(home)) + '</span> - <span>' + esc(teamScore(away)) + '</span></div>' +
+    '<div class="team away">' + (teamLogo(away) ? '<img src="' + esc(teamLogo(away)) + '" alt="" loading="lazy">' : '') + '<span>' + esc(an) + '</span></div>' +
+    '<div class="chev">&#8250;</div>' +
+    '<a class="yt-link" href="' + esc(ytSearchUrl(hn, an)) + '" target="_blank" rel="noopener" onclick="event.stopPropagation()">&#9654; Tonton cuplikan di YouTube</a>' +
+    '</article>';
+}
+
+function renderLive(matches) {
+  currentEvents = new Map();
+  matches.forEach(function (m) { currentEvents.set(String(m.event.id), m.event); });
+  if (!matches.length) {
+    $('#content').innerHTML = '<div class="empty-box">Tidak ada laga yang sedang berjalan saat ini.<br>Tab ini refresh otomatis tiap 30 detik — laga yang baru kick-off akan muncul sendiri.</div>';
+    $('#legend').textContent = 'Semua jam sudah dalam WIB.';
+    updateLiveBadge(0);
+    return;
+  }
+  updateLiveBadge(matches.length);
+  var byLeague = {};
+  var order = [];
+  matches.forEach(function (m) {
+    var k = m.league.id;
+    if (!byLeague[k]) { byLeague[k] = { league: m.league, items: [] }; order.push(k); }
+    byLeague[k].items.push(m.event);
+  });
+  var html = order.map(function (k) {
+    var g = byLeague[k];
+    return '<div class="date-group"><h2>' + esc(g.league.name) + ' <span class="live-pill">LIVE</span></h2>' +
+      g.items.map(function (ev) { return liveMatchRowHtml(ev); }).join('') + '</div>';
+  }).join('');
+  $('#content').innerHTML = html;
+  $('#legend').textContent = 'Skor dan menit diperbarui otomatis tiap 30 detik. Ketuk satu laga untuk melihat pencetak gol dan statistik.';
+}
+
+/* ---------------- klasemen LIVE ----------------
+   Klasemen resmi (ESPN) hanya berubah setelah laga selesai. Saat ada laga
+   berjalan, hitung ulang dari skor menit itu juga: laga live dianggap
+   selesai dengan skor saat ini (menang 3 poin, seri 1 poin), lalu urutkan
+   ulang berdasarkan poin, selisih gol, dan posisi awal. */
+function computeLiveTable(baseRows, liveEvents) {
+  var rows = baseRows.map(function (r) {
+    var c = {};
+    Object.keys(r).forEach(function (k) { c[k] = r[k]; });
+    c.baseRank = r.rank;
+    c.live = false;
+    return c;
+  });
+  var byName = {};
+  rows.forEach(function (r) { byName[normName(r.team)] = r; });
+  liveEvents.forEach(function (ev) {
+    var home = compOf(ev, 'home');
+    var away = compOf(ev, 'away');
+    var hn = (home.team && home.team.displayName) || teamName(home);
+    var an = (away.team && away.team.displayName) || teamName(away);
+    var hr = byName[normName(hn)];
+    var ar = byName[normName(an)];
+    if (!hr || !ar) return;
+    var hs = num(home.score), as = num(away.score);
+    hr.live = true; ar.live = true;
+    hr.played += 1; ar.played += 1;
+    if (hs > as) { hr.won += 1; ar.lost += 1; hr.points += 3; }
+    else if (hs < as) { ar.won += 1; hr.lost += 1; ar.points += 3; }
+    else { hr.drawn += 1; ar.drawn += 1; hr.points += 1; ar.points += 1; }
+    hr.gd += (hs - as); ar.gd += (as - hs);
+    if (hr.gf != null) { hr.gf += hs; hr.ga += as; }
+    if (ar.gf != null) { ar.gf += as; ar.ga += hs; }
+  });
+  rows.sort(function (a, b) {
+    if (b.points !== a.points) return b.points - a.points;
+    if (b.gd !== a.gd) return b.gd - a.gd;
+    return a.baseRank - b.baseRank;
+  });
+  rows.forEach(function (r, i) {
+    r.rank = i + 1;
+    r.move = r.baseRank - r.rank; /* + = naik, - = turun */
+  });
+  return rows;
+}
+
+function renderTableLive(league, baseData, liveEvents) {
+  var rows = computeLiveTable(baseData.rows || [], liveEvents);
+  if (!rows.length) { renderTable(league, baseData); return; }
+  var hasGF = rows.some(function (r) { return r.gf != null; });
+  var html = '<div class="live-banner"><span class="live-dot"></span><strong>KLASEMEN LIVE</strong><span> — dihitung dari skor yang sedang berjalan, diperbarui tiap 30 detik</span></div>';
+  html += '<div class="table-wrap"><table class="standings"><thead><tr>' +
+    '<th>#</th><th></th><th style="text-align:left">Tim</th><th>M</th><th>Mng</th><th>S</th><th>K</th>' +
+    (hasGF ? '<th>GM</th><th>GA</th>' : '') +
+    '<th>SG</th><th>Poin</th></tr></thead><tbody>';
+  rows.forEach(function (r) {
+    var z = zoneOf(league, r.rank);
+    var move = r.move > 0 ? '<span class="mv up" title="Naik ' + r.move + ' posisi">&#9650;' + r.move + '</span>'
+      : (r.move < 0 ? '<span class="mv down" title="Turun ' + (-r.move) + ' posisi">&#9660;' + (-r.move) + '</span>'
+      : '<span class="mv same" title="Posisi tetap">&ndash;</span>');
+    html += '<tr' + (z ? ' class="z-' + z + '"' : '') + '>' +
+      '<td>' + r.rank + '</td><td class="mv-cell">' + move + '</td>' +
+      '<td class="team-cell">' + (r.logo ? '<img src="' + esc(r.logo) + '" alt="" loading="lazy">' : '') + esc(r.team) + (r.live ? ' <span class="live-pill sm">LIVE</span>' : '') + '</td>' +
+      '<td>' + r.played + '</td><td>' + r.won + '</td><td>' + r.drawn + '</td><td>' + r.lost + '</td>' +
+      (hasGF ? '<td>' + r.gf + '</td><td>' + r.ga + '</td>' : '') +
+      '<td>' + (r.gd > 0 ? '+' + r.gd : r.gd) + '</td>' +
+      '<td class="pts">' + r.points + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  if (baseData.partial) {
+    html += '<p class="note">Menampilkan ' + rows.length + ' dari ' + league.size + ' tim — sumber cadangan (TheSportsDB) hanya menyediakan 5 baris teratas. Muat ulang untuk mencoba sumber utama (ESPN).</p>';
+  }
+  $('#content').innerHTML = html;
+  var legendParts = [];
+  Object.keys(league.zoneLabels).forEach(function (k) {
+    legendParts.push('<span class="sw" style="background:' + zoneColor(k) + '"></span>' + esc(league.zoneLabels[k]));
+  });
+  $('#legend').innerHTML = legendParts.join('') + ' &nbsp;•&nbsp; Klasemen live diurutkan berdasarkan poin lalu selisih gol (bukan head-to-head) &nbsp;•&nbsp; Sumber: ' + esc(baseData.source || 'ESPN');
+}
+
+function applyLiveToTable(league, baseData, force) {
+  loadLiveLeague(league, force).then(function (r) {
+    if (state.league !== league || state.view !== 'table') return;
+    if (!r.data.length) { renderTable(league, baseData); return; }
+    renderTableLive(league, baseData, r.data);
+  }).catch(function () {
+    if (state.league !== league || state.view !== 'table') return;
+    renderTable(league, baseData);
+  });
+}
+
+/* refresh berkala saat tab Live / Klasemen dibuka */
+function refreshLiveParts() {
+  if (state.view === 'live') {
+    loadLiveAll(true).then(function (r) {
+      if (state.view !== 'live') return;
+      setUpdated(r.ts);
+      renderLive(r.data);
+    }).catch(function () { /* biarkan tampilan lama; coba lagi di polling berikut */ });
+  } else if (state.view === 'table' && state.lastTable && state.lastTableLeague) {
+    applyLiveToTable(state.lastTableLeague, state.lastTable, true);
+  }
+}
+function startLiveTimer() {
+  stopLiveTimer();
+  if (state.view === 'live' || state.view === 'table') {
+    state.liveTimer = setInterval(refreshLiveParts, LIVE_POLL_MS);
+  }
+}
+function stopLiveTimer() {
+  if (state.liveTimer) { clearInterval(state.liveTimer); state.liveTimer = null; }
+}
+
 function zoneOf(league, rank) {
   var z = league.zones;
   if (z.ucl && rank >= z.ucl[0] && rank <= z.ucl[1]) return 'ucl';
@@ -592,7 +838,17 @@ function closeModal() {
 function loadCurrentView() {
   var league = state.league;
   var view = state.view;
-  if (view === 'results') {
+  if (view === 'live') {
+    showLoading('Memuat laga yang sedang berjalan…');
+    loadLiveAll(false).then(function (r) {
+      if (state.view !== view) return;
+      setUpdated(r.ts);
+      renderLive(r.data);
+    }).catch(function (err) {
+      if (state.view !== view) return;
+      showError(err.message || 'Gagal memuat laga live.');
+    });
+  } else if (view === 'results') {
     showLoading('Memuat hasil ' + league.name + '…');
     loadResults(league).then(function (r) {
       if (state.league !== league || state.view !== view) return;
@@ -617,7 +873,10 @@ function loadCurrentView() {
     loadTable(league).then(function (r) {
       if (state.league !== league || state.view !== view) return;
       setUpdated(r.ts);
+      state.lastTable = r.data;
+      state.lastTableLeague = league;
       renderTable(league, r.data);
+      applyLiveToTable(league, r.data, false);
     }).catch(function (err) {
       if (state.league !== league || state.view !== view) return;
       showError(err.message || 'Gagal memuat klasemen.');
@@ -636,6 +895,7 @@ function setView(view) {
   state.view = view;
   var btns = document.querySelectorAll('#viewTabs button');
   btns.forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-view') === view); });
+  startLiveTimer();
   loadCurrentView();
 }
 
@@ -674,6 +934,8 @@ function init() {
     clearCache('ler_' + l.id + '_results');
     clearCache('ler_' + l.id + '_fixtures');
     clearCache('ler_' + l.id + '_table');
+    clearCache('ler_' + l.id + '_live');
+    clearCache('ler_live_all');
     clearCache('ler_ticker');
     setUpdated(null);
     $('#updatedAt').textContent = 'Memuat ulang…';
@@ -689,6 +951,8 @@ function init() {
   });
   loadTicker();
   loadCurrentView();
+  /* isi badge jumlah laga live sekali saat halaman dibuka */
+  loadLiveAll(false).then(function (r) { updateLiveBadge(r.data.length); }).catch(function () {});
 }
 
 document.addEventListener('DOMContentLoaded', init);
