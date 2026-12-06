@@ -31,7 +31,11 @@ var LEAGUES = [
     zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } },
   { id: 'uecl',       name: 'Conference League', espn: 'uefa.europa.conf', tsdb: 5071, size: 36,
     zones: { ucl: [1, 8], uel: [9, 24], deg: [25, 36] },
-    zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } }
+    zoneLabels: { ucl: 'Lolos langsung 16 besar', uel: 'Play-off', deg: 'Tersingkir' } },
+  { id: 'ligaindo',    name: 'Liga Indonesia',    espn: 'idn.1',           tsdb: 4790, size: 18,
+    tsdbFallback: true,
+    zones: { ucl: [1, 2], deg: [16, 18] },
+    zoneLabels: { ucl: 'Zona kompetisi Asia (AFC)', deg: 'Zona degradasi' } }
 ];
 
 var NEWS_SLUGS = ['eng.1', 'esp.1', 'ita.1', 'ger.1', 'fra.1', 'uefa.champions'];
@@ -119,6 +123,75 @@ function espnNews(slug, limit) {
 function tsdbTable(id) {
   return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/lookuptable.php?l=' + id + '&s=2026-2027');
 }
+function tsdbSeasonEvents(id) {
+  return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/eventsseason.php?id=' + id + '&s=2026-2027');
+}
+function tsdbNextLeague(id) {
+  return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/eventsnextleague.php?id=' + id);
+}
+function tsdbLastLeague(id) {
+  return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/eventslastleague.php?id=' + id);
+}
+
+/* TheSportsDB -> bentuk event ESPN, supaya render Hasil/Jadwal yang sama bisa dipakai.
+   strTime TSDB dalam UTC (08:30 UTC = 15:30 WIB, sesuai jam kick-off Liga 1).
+   id diberi awalan 'tsdb-' agar tidak tertukar dengan id event ESPN (mis. di findAnchorEvent). */
+function tsdbEventToEspn(e) {
+  var st = e.strStatus || '';
+  var state = 'pre';
+  if (st === 'FT' || /finished/i.test(st)) state = 'post';
+  else if (/^(1H|HT|2H|ET|PEN)$/i.test(st) || /half|extra time|penalt/i.test(st)) state = 'in';
+  function score(v) { return v == null ? null : Number(v); }
+  return {
+    id: 'tsdb-' + e.idEvent,
+    date: (e.dateEvent || '') + 'T' + (e.strTime || '00:00:00') + 'Z',
+    status: { type: { state: state, detail: state === 'post' ? 'FT' : '' } },
+    competitions: [{ competitors: [
+      { homeAway: 'home', team: { displayName: e.strHomeTeam || '', shortDisplayName: e.strHomeTeam || '', logo: e.strHomeTeamBadge || '' }, score: score(e.intHomeScore) },
+      { homeAway: 'away', team: { displayName: e.strAwayTeam || '', shortDisplayName: e.strAwayTeam || '', logo: e.strAwayTeamBadge || '' }, score: score(e.intAwayScore) }
+    ] }]
+  };
+}
+
+/* Cadangan TSDB untuk liga yang ESPN-nya kosong (saat ini hanya Liga Indonesia).
+   eventsseason = musim penuh, eventsnextleague = laga berikut, eventslastleague = laga lalu.
+   Data kunci uji TSDB sangat parsial (eventsseason hanya 15 laga awal musim Sep 2026,
+   eventslastleague kosong, eventsnextleague hanya 1 laga) — jadi ketiga sumber digabung,
+   lalu difilter ke jendela tanggal yang sama dengan ESPN. */
+function loadTsdbFallbackEvents(league) {
+  var key = 'ler_' + league.id + '_tsdb';
+  var cached = getCache(key, CACHE_TTL);
+  if (cached) return Promise.resolve(cached.data);
+  return Promise.allSettled([tsdbSeasonEvents(league.tsdb), tsdbNextLeague(league.tsdb), tsdbLastLeague(league.tsdb)])
+    .then(function (settled) {
+      var map = new Map();
+      settled.forEach(function (s) {
+        if (s.status !== 'fulfilled') return;
+        (s.value.events || []).forEach(function (e) {
+          if (e && e.idEvent) map.set(String(e.idEvent), tsdbEventToEspn(e));
+        });
+      });
+      var events = Array.from(map.values()).sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
+      setCache(key, events);
+      return events;
+    });
+}
+
+/* filter cadangan TSDB ke jendela yang sama dengan ESPN: hasil = 7 hari terakhir,
+   jadwal = 7 hari ke depan (toleransi +1 hari untuk pergantian tanggal UTC). */
+function tsdbWindowEvents(league, mode) {
+  var now = Date.now();
+  var from = mode === 'results' ? now - 7 * 86400000 : now;
+  var to = mode === 'results' ? now : now + 8 * 86400000;
+  var want = mode === 'results' ? 'post' : 'pre';
+  return loadTsdbFallbackEvents(league).then(function (events) {
+    return events.filter(function (ev) {
+      var st = ev.status && ev.status.type && ev.status.type.state;
+      var t = new Date(ev.date).getTime();
+      return st === want && t >= from && t <= to;
+    });
+  });
+}
 
 /* ---------------- pemuat data ---------------- */
 function loadResults(league) {
@@ -138,8 +211,19 @@ function loadResults(league) {
           if (st === 'post') map.set(ev.id, ev);
         });
       });
-      if (!anyOk) throw new Error('Gagal memuat hasil — periksa koneksi internet, lalu coba lagi.');
+      if (!anyOk && !league.tsdbFallback) throw new Error('Gagal memuat hasil — periksa koneksi internet, lalu coba lagi.');
       var events = Array.from(map.values()).sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+      if (!events.length && league.tsdbFallback) {
+        /* ESPN kosong untuk liga ini — coba cadangan TSDB (atau kalau ESPN gagal total) */
+        return tsdbWindowEvents(league, 'results').then(function (fb) {
+          if (fb.length) return fb;
+          if (!anyOk) throw new Error('Gagal memuat hasil — periksa koneksi internet, lalu coba lagi.');
+          return [];
+        });
+      }
+      return events;
+    })
+    .then(function (events) {
       setCache(key, events);
       return { data: events, ts: Date.now(), cached: false };
     });
@@ -162,8 +246,19 @@ function loadFixtures(league) {
           if (st === 'pre') map.set(ev.id, ev);
         });
       });
-      if (!anyOk) throw new Error('Gagal memuat jadwal — periksa koneksi internet, lalu coba lagi.');
+      if (!anyOk && !league.tsdbFallback) throw new Error('Gagal memuat jadwal — periksa koneksi internet, lalu coba lagi.');
       var events = Array.from(map.values()).sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
+      if (!events.length && league.tsdbFallback) {
+        /* ESPN kosong untuk liga ini — coba cadangan TSDB (atau kalau ESPN gagal total) */
+        return tsdbWindowEvents(league, 'fixtures').then(function (fb) {
+          if (fb.length) return fb;
+          if (!anyOk) throw new Error('Gagal memuat jadwal — periksa koneksi internet, lalu coba lagi.');
+          return [];
+        });
+      }
+      return events;
+    })
+    .then(function (events) {
       setCache(key, events);
       return { data: events, ts: Date.now(), cached: false };
     });
@@ -252,7 +347,13 @@ function updateLiveBadge(count) {
 /* cari satu event terbaru untuk mengambil klasemen dari summary-nya */
 function findAnchorEvent(league) {
   var cachedRes = getCache('ler_' + league.id + '_results', CACHE_TTL);
-  if (cachedRes && cachedRes.data && cachedRes.data.length) return Promise.resolve(cachedRes.data[0].id);
+  if (cachedRes && cachedRes.data && cachedRes.data.length) {
+    /* lewati event cadangan TSDB (id 'tsdb-...') — bukan event ESPN, summary-nya tidak ada */
+    for (var i = 0; i < cachedRes.data.length; i++) {
+      var cid = String(cachedRes.data[i].id || '');
+      if (cid.indexOf('tsdb-') !== 0) return Promise.resolve(cachedRes.data[i].id);
+    }
+  }
   var batches = [[0, -1, -2, -3, -4, -5, -6], [-7, -8, -9, -10, -11, -12, -13]];
   var chain = Promise.resolve(null);
   batches.forEach(function (batch) {
@@ -889,6 +990,57 @@ function buildLeagueTabs() {
   nav.innerHTML = LEAGUES.map(function (l) {
     return '<button type="button" data-league="' + l.id + '"' + (l.id === state.league.id ? ' class="active"' : '') + '>' + esc(l.name) + '</button>';
   }).join('');
+  var active = nav.querySelector('button.active');
+  if (active) active.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  updateTabsArrows();
+}
+
+/* Pilihan liga bisa digeser di web desktop: tombol panah + drag mouse +
+   roda mouse vertikal dialihkan ke geser horizontal (scrollbar sengaja
+   disembunyikan, jadi tanpa ini liga di kanan tidak terjangkau). */
+function updateTabsArrows() {
+  var nav = $('#leagueTabs'), prev = $('#tabsPrev'), next = $('#tabsNext');
+  if (!nav || !prev || !next) return;
+  var canScroll = nav.scrollWidth > nav.clientWidth + 1;
+  prev.hidden = !canScroll || nav.scrollLeft <= 0;
+  next.hidden = !canScroll || nav.scrollLeft + nav.clientWidth >= nav.scrollWidth - 1;
+}
+
+function initLeagueTabsScroll() {
+  var nav = $('#leagueTabs'), prev = $('#tabsPrev'), next = $('#tabsNext');
+  if (!nav) return;
+  nav.addEventListener('scroll', updateTabsArrows, { passive: true });
+  window.addEventListener('resize', updateTabsArrows);
+  if (prev) prev.addEventListener('click', function () { nav.scrollBy({ left: -260, behavior: 'smooth' }); });
+  if (next) next.addEventListener('click', function () { nav.scrollBy({ left: 260, behavior: 'smooth' }); });
+  /* roda mouse: geser vertikal jadi horizontal di baris liga */
+  nav.addEventListener('wheel', function (e) {
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && nav.scrollWidth > nav.clientWidth) {
+      e.preventDefault();
+      nav.scrollLeft += e.deltaY;
+    }
+  }, { passive: false });
+  /* drag dengan mouse (desktop) */
+  var down = false, moved = false, startX = 0, startLeft = 0;
+  nav.addEventListener('pointerdown', function (e) {
+    if (e.pointerType === 'mouse' && e.button === 0) {
+      down = true; moved = false; startX = e.clientX; startLeft = nav.scrollLeft;
+      nav.classList.add('dragging');
+    }
+  });
+  nav.addEventListener('pointermove', function (e) {
+    if (!down) return;
+    if (Math.abs(e.clientX - startX) > 5) moved = true;
+    nav.scrollLeft = startLeft - (e.clientX - startX);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) {
+    nav.addEventListener(ev, function () { down = false; nav.classList.remove('dragging'); });
+  });
+  /* seretan jangan sampai kepencet jadi ganti liga (capture, sebelum handler klik liga) */
+  nav.addEventListener('click', function (e) {
+    if (moved) { e.preventDefault(); e.stopImmediatePropagation(); moved = false; }
+  }, true);
+  updateTabsArrows();
 }
 
 function setView(view) {
@@ -910,6 +1062,7 @@ function setLeague(id) {
 
 function init() {
   buildLeagueTabs();
+  initLeagueTabsScroll();
   document.querySelectorAll('#viewTabs button').forEach(function (b) {
     b.addEventListener('click', function () { setView(b.getAttribute('data-view')); });
   });
@@ -935,6 +1088,7 @@ function init() {
     clearCache('ler_' + l.id + '_fixtures');
     clearCache('ler_' + l.id + '_table');
     clearCache('ler_' + l.id + '_live');
+    clearCache('ler_' + l.id + '_tsdb');
     clearCache('ler_live_all');
     clearCache('ler_ticker');
     setUpdated(null);

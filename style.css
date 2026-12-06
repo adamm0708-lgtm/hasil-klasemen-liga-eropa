@@ -153,14 +153,36 @@ button { font: inherit; cursor: pointer; }
 
 /* ---------- Tabs ---------- */
 main { max-width: 960px; margin: 0 auto; padding: 0 12px 32px; }
+.league-tabs-wrap { position: relative; }
 .league-tabs {
   display: flex;
   gap: 8px;
   overflow-x: auto;
   padding: 16px 4px 8px;
   scrollbar-width: none;
+  cursor: grab;
+  scroll-behavior: smooth;
 }
+.league-tabs.dragging { cursor: grabbing; scroll-behavior: auto; }
 .league-tabs::-webkit-scrollbar { display: none; }
+.tabs-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+}
+.tabs-arrow.left { left: 0; }
+.tabs-arrow.right { right: 0; }
 .league-tabs button {
   flex: 0 0 auto;
   border: 2px solid var(--border);

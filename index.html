@@ -28,7 +28,11 @@
 </header>
 
 <main>
-  <nav class="league-tabs" id="leagueTabs" aria-label="Pilih liga"></nav>
+  <div class="league-tabs-wrap" id="leagueTabsWrap">
+    <button type="button" class="tabs-arrow left" id="tabsPrev" aria-label="Geser pilihan liga ke kiri">&#8249;</button>
+    <nav class="league-tabs" id="leagueTabs" aria-label="Pilih liga"></nav>
+    <button type="button" class="tabs-arrow right" id="tabsNext" aria-label="Geser pilihan liga ke kanan">&#8250;</button>
+  </div>
   <nav class="view-tabs" id="viewTabs" aria-label="Pilih tampilan">
     <button type="button" data-view="live">Live <span class="live-count" id="liveCount" hidden></span></button>
     <button type="button" data-view="results" class="active">Hasil</button>
@@ -76,6 +80,11 @@
       <article class="watch-card">
         <h3>Conference League</h3>
         <a class="watch-link" href="https://www.beinsports.com" target="_blank" rel="noopener">beIN SPORTS CONNECT</a>
+      </article>
+      <article class="watch-card">
+        <h3>Liga Indonesia</h3>
+        <a class="watch-link" href="https://www.vidio.com" target="_blank" rel="noopener">Vidio &mdash; semua laga</a>
+        <a class="watch-link" href="https://www.indosiar.com" target="_blank" rel="noopener">Indosiar &mdash; laga pilihan, gratis</a>
       </article>
     </div>
   </section>
