@@ -572,6 +572,28 @@ function openWaShare(text) {
   window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener');
 }
 
+/* Salin teks jadwal ke clipboard (tombol "Salin Jadwal") — pakai Clipboard
+   API kalau ada, kalau tidak pakai textarea + execCommand sebagai cadangan. */
+function copyText(text, btn) {
+  var done = function () {
+    var old = btn.textContent;
+    btn.textContent = 'Disalin!';
+    setTimeout(function () { btn.textContent = old; }, 2000);
+  };
+  var fallback = function () {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (e) { /* biarkan tombol apa adanya */ }
+    document.body.removeChild(ta);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, fallback);
+  } else fallback();
+}
+
 function renderFixtures(league, events) {
   if (!events.length) {
     $('#content').innerHTML = '<div class="empty-box">Belum ada jadwal dalam 7 hari ke depan untuk liga ini.</div>';
@@ -582,6 +604,7 @@ function renderFixtures(league, events) {
   var first = groups[0];
   var html = '<div class="share-bar">' +
     '<button type="button" class="share-wa-btn" id="shareWaBtn">Bagikan jadwal ke WhatsApp</button>' +
+    '<button type="button" class="share-copy-btn" id="copyJadwalBtn">Salin Jadwal</button>' +
     '<span class="share-note">' + esc(first.events.length) + ' laga &middot; ' + esc(first.date) + '</span></div>';
   html += groups.map(function (g) {
     return '<div class="date-group"><h2>' + esc(g.date) + '</h2>' +
@@ -591,6 +614,8 @@ function renderFixtures(league, events) {
   $('#legend').textContent = 'Semua jam sudah dalam WIB.';
   var btn = $('#shareWaBtn');
   if (btn) btn.addEventListener('click', function () { openWaShare(waShareText(league, first)); });
+  var copyBtn = $('#copyJadwalBtn');
+  if (copyBtn) copyBtn.addEventListener('click', function () { copyText(waShareText(league, first), copyBtn); });
 }
 
 /* ---------------- tab Live ---------------- */

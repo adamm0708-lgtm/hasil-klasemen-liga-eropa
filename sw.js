@@ -2,7 +2,7 @@
    Caches the app shell only (HTML/JS/CSS/icons). Live data from ESPN and
    TheSportsDB is NEVER cached — it always goes to the network so scores
    and standings stay fresh. */
-var CACHE = 'klasemen-liga-v1';
+var CACHE = 'klasemen-liga-v2';
 var SHELL = [
   './',
   'index.html',
