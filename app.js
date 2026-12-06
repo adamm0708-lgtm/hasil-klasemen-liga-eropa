@@ -132,15 +132,27 @@ function tsdbNextLeague(id) {
 function tsdbLastLeague(id) {
   return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/eventslastleague.php?id=' + id);
 }
+function tsdbPastLeague(id) {
+  return fetchJSON('https://www.thesportsdb.com/api/v1/json/123/eventspastleague.php?id=' + id);
+}
 
 /* TheSportsDB -> bentuk event ESPN, supaya render Hasil/Jadwal yang sama bisa dipakai.
    strTime TSDB dalam UTC (08:30 UTC = 15:30 WIB, sesuai jam kick-off Liga 1).
    id diberi awalan 'tsdb-' agar tidak tertukar dengan id event ESPN (mis. di findAnchorEvent). */
-function tsdbEventToEspn(e) {
+function tsdbEventToEspn(e, fromPast) {
   var st = e.strStatus || '';
   var state = 'pre';
   if (st === 'FT' || /finished/i.test(st)) state = 'post';
   else if (/^(1H|HT|2H|ET|PEN)$/i.test(st) || /half|extra time|penalt/i.test(st)) state = 'in';
+  /* TSDB sering telat mengubah status laga yang sudah selesai (masih '2H' padahal
+     peluit akhir sudah berbunyi — terbukti Persebaya vs Persib 6 Des 2026: TSDB '2H',
+     persib.co.id sudah 'FT' 1-1). eventspastleague hanya berisi laga yang sudah
+     dimainkan, jadi laga 'in' dari sana yang kick-off-nya sudah >95 menit lalu
+     dianggap selesai — laga liga praktis tidak berjalan lebih lama dari itu. */
+  if (fromPast && state === 'in') {
+    var kickoff = new Date((e.dateEvent || '') + 'T' + (e.strTime || '00:00:00') + 'Z').getTime();
+    if (!isNaN(kickoff) && Date.now() - kickoff > 95 * 60000) state = 'post';
+  }
   function score(v) { return v == null ? null : Number(v); }
   return {
     id: 'tsdb-' + e.idEvent,
@@ -154,21 +166,22 @@ function tsdbEventToEspn(e) {
 }
 
 /* Cadangan TSDB untuk liga yang ESPN-nya kosong (saat ini hanya Liga Indonesia).
-   eventsseason = musim penuh, eventsnextleague = laga berikut, eventslastleague = laga lalu.
-   Data kunci uji TSDB sangat parsial (eventsseason hanya 15 laga awal musim Sep 2026,
-   eventslastleague kosong, eventsnextleague hanya 1 laga) — jadi ketiga sumber digabung,
-   lalu difilter ke jendela tanggal yang sama dengan ESPN. */
+   eventsseason = musim penuh, eventsnextleague = laga berikut, eventslastleague = laga lalu,
+   eventspastleague = laga yang sudah dimainkan (PENTING: eventslastleague sering
+   kosong untuk liga ini — Persebaya vs Persib 6 Des 2026 hanya ada di eventspastleague).
+   Data kunci uji TSDB sangat parsial (eventsseason hanya 15 laga awal musim Sep 2026) —
+   jadi keempat sumber digabung, lalu difilter ke jendela tanggal yang sama dengan ESPN. */
 function loadTsdbFallbackEvents(league) {
   var key = 'ler_' + league.id + '_tsdb';
   var cached = getCache(key, CACHE_TTL);
   if (cached) return Promise.resolve(cached.data);
-  return Promise.allSettled([tsdbSeasonEvents(league.tsdb), tsdbNextLeague(league.tsdb), tsdbLastLeague(league.tsdb)])
+  return Promise.allSettled([tsdbSeasonEvents(league.tsdb), tsdbNextLeague(league.tsdb), tsdbLastLeague(league.tsdb), tsdbPastLeague(league.tsdb)])
     .then(function (settled) {
       var map = new Map();
-      settled.forEach(function (s) {
+      settled.forEach(function (s, i) {
         if (s.status !== 'fulfilled') return;
         (s.value.events || []).forEach(function (e) {
-          if (e && e.idEvent) map.set(String(e.idEvent), tsdbEventToEspn(e));
+          if (e && e.idEvent) map.set(String(e.idEvent), tsdbEventToEspn(e, i === 3));
         });
       });
       var events = Array.from(map.values()).sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
@@ -307,9 +320,19 @@ function loadLiveAll(force) {
       });
     });
     if (!anyOk) throw new Error('Gagal memuat laga live — periksa koneksi internet, lalu coba lagi.');
-    matches.sort(function (a, b) { return new Date(a.event.date) - new Date(b.event.date); });
-    setCache(key, matches);
-    return { data: matches, ts: Date.now(), cached: false };
+    /* Liga cadangan (ESPN kosong, mis. Liga Indonesia): laga live dari TSDB.
+       Skor ikut cache cadangan 15 menit — tidak secepat ESPN (30 detik), tapi
+       lebih baik daripada tidak muncul sama sekali. */
+    var fbJobs = LEAGUES.filter(function (l) { return l.tsdbFallback; }).map(function (l) {
+      return loadTsdbFallbackEvents(l).then(function (events) {
+        events.forEach(function (ev) { if (isLiveEvent(ev)) matches.push({ league: l, event: ev }); });
+      }).catch(function () {});
+    });
+    return Promise.all(fbJobs).then(function () {
+      matches.sort(function (a, b) { return new Date(a.event.date) - new Date(b.event.date); });
+      setCache(key, matches);
+      return { data: matches, ts: Date.now(), cached: false };
+    });
   });
 }
 
