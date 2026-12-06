@@ -41,7 +41,7 @@ var LEAGUES = [
 var NEWS_SLUGS = ['eng.1', 'esp.1', 'ita.1', 'ger.1', 'fra.1', 'uefa.champions'];
 var TRANSFER_RE = /transfer|rumor|rumour|\bbid\b|sign|deal|target|join|exit/i;
 var CACHE_TTL = 15 * 60 * 1000;      // 15 menit untuk liga+tampilan & ticker
-var CACHE_VERSION = 3;               // naikkan tiap ada perubahan bentuk/sumber data — cache lama otomatis diabaikan
+var CACHE_VERSION = 4;               // naikkan tiap ada perubahan bentuk/sumber data — cache lama otomatis diabaikan
 var SUMMARY_TTL = 60 * 60 * 1000;    // 60 menit untuk detail laga (tidak berubah setelah FT)
 var LIVE_TTL = 30 * 1000;            // 30 detik untuk data live (skor + menit berjalan)
 var LIVE_POLL_MS = 30 * 1000;        // refresh otomatis tiap 30 detik saat tab Live / Klasemen dibuka
@@ -140,16 +140,22 @@ function tsdbPastLeague(id) {
 /* TheSportsDB -> bentuk event ESPN, supaya render Hasil/Jadwal yang sama bisa dipakai.
    strTime TSDB dalam UTC (08:30 UTC = 15:30 WIB, sesuai jam kick-off Liga 1).
    id diberi awalan 'tsdb-' agar tidak tertukar dengan id event ESPN (mis. di findAnchorEvent). */
-function tsdbEventToEspn(e) {
+function tsdbEventToEspn(e, fromPast) {
   var st = e.strStatus || '';
   var state = 'pre';
   if (st === 'FT' || /finished/i.test(st)) state = 'post';
   else if (/^(1H|HT|2H|ET|PEN)$/i.test(st) || /half|extra time|penalt/i.test(st)) state = 'in';
-  /* JANGAN tebak FT dari jam dinding: kick-off bisa molor / babak pertama bisa
-     panjang (terbukti 6 Des 2026 — Persebaya vs Persib masih 2H menit 82' padahal
-     sudah 103 menit sejak jadwal kick-off; aturan ">95 menit = FT" sempat salah
-     menandai laga yang masih jalan sebagai selesai). Status TSDB yang jadi patokan:
-     begitu TSDB menulis FT, laga pindah sendiri dari Live ke Hasil. */
+  /* TSDB telat mengubah status laga yang sudah selesai (masih '2H' 30 menit setelah
+     peluit akhir — terbukti Persebaya vs Persib 6 Des 2026). eventspastleague hanya
+     berisi laga yang sudah dimainkan, jadi laga 'in' dari sana yang kick-off-nya
+     sudah >120 menit lalu dianggap selesai. Ambang 120 menit, BUKAN 95: kick-off
+     bisa molor dan babak pertama bisa panjang — laga ini masih menit 82' padahal
+     sudah 103 menit sejak jadwal kick-off, jadi 95 menit terbukti terlalu pendek
+     dan sempat salah menandai laga yang masih jalan sebagai selesai. */
+  if (fromPast && state === 'in') {
+    var kickoff = new Date((e.dateEvent || '') + 'T' + (e.strTime || '00:00:00') + 'Z').getTime();
+    if (!isNaN(kickoff) && Date.now() - kickoff > 120 * 60000) state = 'post';
+  }
   function score(v) { return v == null ? null : Number(v); }
   return {
     id: 'tsdb-' + e.idEvent,
@@ -175,10 +181,10 @@ function loadTsdbFallbackEvents(league) {
   return Promise.allSettled([tsdbSeasonEvents(league.tsdb), tsdbNextLeague(league.tsdb), tsdbLastLeague(league.tsdb), tsdbPastLeague(league.tsdb)])
     .then(function (settled) {
       var map = new Map();
-      settled.forEach(function (s) {
+      settled.forEach(function (s, i) {
         if (s.status !== 'fulfilled') return;
         (s.value.events || []).forEach(function (e) {
-          if (e && e.idEvent) map.set(String(e.idEvent), tsdbEventToEspn(e));
+          if (e && e.idEvent) map.set(String(e.idEvent), tsdbEventToEspn(e, i === 3));
         });
       });
       var events = Array.from(map.values()).sort(function (a, b) { return new Date(a.date) - new Date(b.date); });
