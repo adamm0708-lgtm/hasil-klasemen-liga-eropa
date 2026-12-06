@@ -554,18 +554,43 @@ function renderResults(events) {
   $('#legend').textContent = 'Ketuk satu hasil untuk melihat pencetak gol, kartu, dan statistik. Tautan YouTube membuka pencarian cuplikan laga tersebut.';
 }
 
-function renderFixtures(events) {
+/* ---------------- bagikan jadwal ke WhatsApp ----------------
+   Teks berisi laga-laga di hari terdekat (biasanya hari ini) untuk liga
+   yang sedang dipilih, klub + jam WIB. Dibuka lewat wa.me agar langsung
+   masuk ke WhatsApp (aplikasi di HP, web di desktop). */
+function waShareText(league, group) {
+  var lines = ['⚽ Jadwal ' + league.name + ' — ' + group.date];
+  group.events.forEach(function (ev) {
+    var hn = teamName(compOf(ev, 'home')), an = teamName(compOf(ev, 'away'));
+    lines.push('• ' + hn + ' vs ' + an + ' — ' + fmtTime(ev.date));
+  });
+  lines.push('');
+  lines.push('Hasil & klasemen: ' + location.origin + location.pathname);
+  return lines.join('\n');
+}
+function openWaShare(text) {
+  window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener');
+}
+
+function renderFixtures(league, events) {
   if (!events.length) {
     $('#content').innerHTML = '<div class="empty-box">Belum ada jadwal dalam 7 hari ke depan untuk liga ini.</div>';
     $('#legend').textContent = '';
     return;
   }
-  var html = groupByWibDate(events).map(function (g) {
+  var groups = groupByWibDate(events);
+  var first = groups[0];
+  var html = '<div class="share-bar">' +
+    '<button type="button" class="share-wa-btn" id="shareWaBtn">Bagikan jadwal ke WhatsApp</button>' +
+    '<span class="share-note">' + esc(first.events.length) + ' laga &middot; ' + esc(first.date) + '</span></div>';
+  html += groups.map(function (g) {
     return '<div class="date-group"><h2>' + esc(g.date) + '</h2>' +
       g.events.map(function (ev) { return matchRowHtml(ev, { mode: 'fixtures', clickable: false }); }).join('') + '</div>';
   }).join('');
   $('#content').innerHTML = html;
   $('#legend').textContent = 'Semua jam sudah dalam WIB.';
+  var btn = $('#shareWaBtn');
+  if (btn) btn.addEventListener('click', function () { openWaShare(waShareText(league, first)); });
 }
 
 /* ---------------- tab Live ---------------- */
@@ -964,7 +989,7 @@ function loadCurrentView() {
     loadFixtures(league).then(function (r) {
       if (state.league !== league || state.view !== view) return;
       setUpdated(r.ts);
-      renderFixtures(r.data);
+      renderFixtures(league, r.data);
     }).catch(function (err) {
       if (state.league !== league || state.view !== view) return;
       showError(err.message || 'Gagal memuat jadwal.');
