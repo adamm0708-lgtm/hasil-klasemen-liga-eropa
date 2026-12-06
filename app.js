@@ -559,7 +559,7 @@ function renderResults(events) {
    yang sedang dipilih, klub + jam WIB. Dibuka lewat wa.me agar langsung
    masuk ke WhatsApp (aplikasi di HP, web di desktop). */
 function waShareText(league, group) {
-  var lines = ['⚽ Jadwal ' + league.name + ' — ' + group.date];
+  var lines = ['*Jadwal ' + league.name + ' — ' + group.date + '*'];
   group.events.forEach(function (ev) {
     var hn = teamName(compOf(ev, 'home')), an = teamName(compOf(ev, 'away'));
     lines.push('• ' + hn + ' vs ' + an + ' — ' + fmtTime(ev.date));
