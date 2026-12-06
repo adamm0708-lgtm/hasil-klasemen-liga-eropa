@@ -41,6 +41,7 @@ var LEAGUES = [
 var NEWS_SLUGS = ['eng.1', 'esp.1', 'ita.1', 'ger.1', 'fra.1', 'uefa.champions'];
 var TRANSFER_RE = /transfer|rumor|rumour|\bbid\b|sign|deal|target|join|exit/i;
 var CACHE_TTL = 15 * 60 * 1000;      // 15 menit untuk liga+tampilan & ticker
+var CACHE_VERSION = 2;               // naikkan tiap ada perubahan bentuk/sumber data — cache lama otomatis diabaikan
 var SUMMARY_TTL = 60 * 60 * 1000;    // 60 menit untuk detail laga (tidak berubah setelah FT)
 var LIVE_TTL = 30 * 1000;            // 30 detik untuk data live (skor + menit berjalan)
 var LIVE_POLL_MS = 30 * 1000;        // refresh otomatis tiap 30 detik saat tab Live / Klasemen dibuka
@@ -89,12 +90,12 @@ function getCache(key, ttl) {
     var raw = localStorage.getItem(key);
     if (!raw) return null;
     var obj = JSON.parse(raw);
-    if (!obj || !obj.ts || (Date.now() - obj.ts > ttl)) return null;
+    if (!obj || !obj.ts || obj.v !== CACHE_VERSION || (Date.now() - obj.ts > ttl)) return null;
     return obj;
   } catch (e) { return null; }
 }
 function setCache(key, data) {
-  try { localStorage.setItem(key, JSON.stringify({ ts: Date.now(), data: data })); } catch (e) {}
+  try { localStorage.setItem(key, JSON.stringify({ ts: Date.now(), v: CACHE_VERSION, data: data })); } catch (e) {}
 }
 function clearCache(key) { try { localStorage.removeItem(key); } catch (e) {} }
 
