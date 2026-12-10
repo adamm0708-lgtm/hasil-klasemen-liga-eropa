@@ -106,7 +106,12 @@ function fetchJSON(url, timeoutMs) {
   return fetch(url, { signal: ctrl.signal }).then(function (res) {
     clearTimeout(timer);
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
+    return res.text();
+  }).then(function (txt) {
+    /* TheSportsDB kunci uji kadang membalas HTTP 200 dengan badan kosong —
+       res.json() atas badan kosong melempar TypeError mentah ke layar. */
+    if (!txt || !txt.trim()) throw new Error('Respon kosong dari server.');
+    try { return JSON.parse(txt); } catch (e) { throw new Error('Respon server tidak valid.'); }
   }).catch(function (err) {
     clearTimeout(timer);
     throw err;
@@ -139,7 +144,7 @@ function tsdbPastLeague(id) {
 
 /* TheSportsDB -> bentuk event ESPN, supaya render Hasil/Jadwal yang sama bisa dipakai.
    strTime TSDB dalam UTC (08:30 UTC = 15:30 WIB, sesuai jam kick-off Liga 1).
-   id diberi awalan 'tsdb-' agar tidak tertukar dengan id event ESPN (mis. di findAnchorEvent). */
+   id diberi awalan 'tsdb-' agar tidak tertukar dengan id event ESPN (mis. di findAnchorEvents). */
 function tsdbEventToEspn(e, fromPast) {
   var st = e.strStatus || '';
   var state = 'pre';
@@ -370,29 +375,44 @@ function updateLiveBadge(count) {
   }
 }
 
-/* cari satu event terbaru untuk mengambil klasemen dari summary-nya */
-function findAnchorEvent(league) {
+/* cari beberapa event terbaru sebagai kandidat jangkar klasemen.
+   TIDAK semua summary ESPN berisi blok standings — mis. 10 Des 2026,
+   summary laga terbaru Europa League (Sunderland–Milan) dan 3 laga
+   terbaru Conference League kosong standings-nya, sementara laga lain
+   di hari yang sama lengkap 36 tim. Karena itu kembalikan daftar
+   kandidat (terbaru dulu, maks 6); loadTable mencoba satu per satu
+   sampai ada yang berisi standings. Satu jangkar saja = klasemen
+   hilang tiap kali laga terbarunya kebetulan tanpa standings. */
+function findAnchorEvents(league) {
+  function pickIds(evs) {
+    var ids = [], seen = {};
+    evs.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+    for (var i = 0; i < evs.length && ids.length < 6; i++) {
+      var cid = String(evs[i].id || '');
+      /* lewati event cadangan TSDB (id 'tsdb-...') — bukan event ESPN, summary-nya tidak ada */
+      if (!cid || cid.indexOf('tsdb-') === 0 || seen[cid]) continue;
+      seen[cid] = true;
+      ids.push(cid);
+    }
+    return ids;
+  }
   var cachedRes = getCache('ler_' + league.id + '_results', CACHE_TTL);
   if (cachedRes && cachedRes.data && cachedRes.data.length) {
-    /* lewati event cadangan TSDB (id 'tsdb-...') — bukan event ESPN, summary-nya tidak ada */
-    for (var i = 0; i < cachedRes.data.length; i++) {
-      var cid = String(cachedRes.data[i].id || '');
-      if (cid.indexOf('tsdb-') !== 0) return Promise.resolve(cachedRes.data[i].id);
-    }
+    var ids = pickIds(cachedRes.data.slice());
+    if (ids.length) return Promise.resolve(ids);
   }
   var batches = [[0, -1, -2, -3, -4, -5, -6], [-7, -8, -9, -10, -11, -12, -13]];
-  var chain = Promise.resolve(null);
+  var chain = Promise.resolve([]);
   batches.forEach(function (batch) {
     chain = chain.then(function (found) {
-      if (found) return found;
+      if (found.length) return found;
       return Promise.allSettled(batch.map(function (o) { return espnScoreboard(league.espn, ymdUTC(o)); }))
         .then(function (settled) {
           var evs = [];
           settled.forEach(function (s) {
             if (s.status === 'fulfilled') evs.push.apply(evs, (s.value.events || []));
           });
-          evs.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
-          return evs.length ? evs[0].id : null;
+          return pickIds(evs);
         });
     });
   });
@@ -411,14 +431,23 @@ function loadTable(league) {
   var cached = getCache(key, CACHE_TTL);
   if (cached) return Promise.resolve({ data: cached.data, ts: cached.ts, cached: true });
 
-  /* 1) Utama: klasemen penuh dari ESPN summary */
-  return findAnchorEvent(league).then(function (anchorId) {
-    if (!anchorId) throw new Error('no-anchor');
-    return espnSummary(league.espn, anchorId);
-  }).then(function (sum) {
-    var entries = (((sum || {}).standings || {}).groups || [])[0];
-    entries = (entries && entries.standings && entries.standings.entries) || [];
-    if (!entries.length) throw new Error('no-entries');
+  /* 1) Utama: klasemen penuh dari ESPN summary — coba jangkar satu per
+     satu sampai ada summary yang berisi standings (lihat findAnchorEvents). */
+  return findAnchorEvents(league).then(function (anchorIds) {
+    if (!anchorIds.length) throw new Error('no-anchor');
+    var chain = Promise.reject();
+    anchorIds.forEach(function (id) {
+      chain = chain.catch(function () {
+        return espnSummary(league.espn, id).then(function (sum) {
+          var entries = (((sum || {}).standings || {}).groups || [])[0];
+          entries = (entries && entries.standings && entries.standings.entries) || [];
+          if (!entries.length) throw new Error('no-entries');
+          return entries;
+        });
+      });
+    });
+    return chain;
+  }).then(function (entries) {
     var rows = entries.map(function (e) {
       var stat = {};
       (e.stats || []).forEach(function (s) { stat[s.name] = s; });
@@ -1056,7 +1085,8 @@ function loadCurrentView() {
       applyLiveToTable(league, r.data, false);
     }).catch(function (err) {
       if (state.league !== league || state.view !== view) return;
-      showError(err.message || 'Gagal memuat klasemen.');
+      /* jangan tampilkan pesan teknis mentah (mis. 'HTTP 403') ke pengguna */
+      showError('Gagal memuat klasemen — periksa koneksi internet, lalu coba lagi.');
     });
   }
 }
